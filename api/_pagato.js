@@ -113,11 +113,13 @@ async function riconcilia(b, req) {
 
 // Controllo periodico (sincronizzazione): le prenotazioni "in attesa" con una sessione Stripe, più vecchie di 3 minuti (al webhook si lascia il tempo
 // di arrivare) e non più vecchie di 3 giorni. Ogni errore resta confinato: la sincronizzazione non si ferma mai per colpa di Stripe.
-async function riconciliaInAttesa(req, { max = 8 } = {}) {
+// bks: prenotazioni già lette dalla sincronizzazione (stesso giro); senza, si leggono qui. Ogni passo resta idempotente: una lista di pochi secondi
+// prima non conferma due volte (riconcilia guarda lo stato su Stripe e confermaPagamento è a passi con marcatore).
+async function riconciliaInAttesa(req, { max = 8, bks } = {}) {
   const out = { controllate: 0, recuperate: 0, errori: [] };
   if (!process.env.STRIPE_SECRET_KEY) return out;
   const t = Date.now();
-  const da = (await E.bkAll()).filter(b => b.stato === 'in_attesa' && b.sessione && !b.scaduta && t - Date.parse(b.creato) > 3 * MIN && t - Date.parse(b.creato) < 3 * DAY)
+  const da = (bks || await E.bkAll()).filter(b => b.stato === 'in_attesa' && b.sessione && !b.scaduta && t - Date.parse(b.creato) > 3 * MIN && t - Date.parse(b.creato) < 3 * DAY)
     .sort((a, c) => String(a.creato).localeCompare(String(c.creato))).slice(0, max);
   for (const b of da) {
     out.controllate++;

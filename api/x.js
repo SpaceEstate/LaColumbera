@@ -22,7 +22,8 @@ const auth=r=>{const t=r.headers.authorization||'',p=t.split('.')[0];return !!S(
 const DEF=require('../data/default.json'),FILL=['servizi','dettagli','cin','cipat'],CODICI=new Set(['cin','cipat']);
 const withDefaults=c=>{if(!c||!Array.isArray(c.apts))return c;const d=new Map((DEF.apts||[]).map(p=>[p.id,p]));
  return{...c,apts:c.apts.map(p=>{const q=d.get(p.id);if(!q)return p;const o={...p};for(const k of FILL)if((o[k]===undefined||(CODICI.has(k)&&String(o[k]).trim()===''))&&q[k]!==undefined)o[k]=q[k];return o})}};
-const cfg=async r=>withDefaults((await jg('cfg'))||await(await fetch('https://'+r.headers.host+'/data/default.json')).json());
+const cfgDa=async(raw,r)=>withDefaults(JSON.parse(raw||'null')||await(await fetch('https://'+r.headers.host+'/data/default.json')).json());      // raw: valore della chiave cfg già letto (sync: MGET)
+const cfg=async r=>cfgDa(await kv('GET','cfg'),r);
 // CIPAT della struttura (lo stesso usato per l'ISTAT, variabile ISTAT_CIPAT): è un codice che per legge compare negli annunci, quindi può essere pubblico. Solo se ha la forma giusta.
 // configurazione pubblica ed eventi del sito: uguali per tutti, in cache sulla rete di Vercel per 60 s (pagine più rapide, meno letture su KV).
 // Dopo un salvataggio il sito si aggiorna entro circa un minuto. La Gestione legge con &v=<ora> e vede sempre i dati appena salvati.
@@ -186,7 +187,13 @@ const sendMail=async(to,subject,html,opts={})=>{if(!process.env.GMAIL_USER||!pro
 // Stato per appartamento in KV (alert:nv:<apt>); la mail conta come inviata solo se l'invio riesce, altrimenti si riprova al giro successivo.
 const OWNER_EMAIL=process.env.OWNER_EMAIL||'patrick.comper@yahoo.com',REPLY_TO=process.env.REPLY_TO||'lacolumbera@gmail.com',ALERT_REMIND_MS=6*3600e3;      // REPLY_TO: a chi risponde l'ospite alla conferma (predefinito: l'indirizzo pubblicato sul sito)
 const hx=v=>String(v==null?'':v).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function syncAlerts(config,req){
+// st: dati già letti dal giro (E.syncRun, con le chiavi alert:nv:<apt>). Se nessun appartamento è «non verificabile» e nessun avviso è aperto
+// non c'è niente da mandare né da scrivere: si esce senza comandi su KV. Altrimenti (o con un dubbio) il controllo di sempre, con il lock.
+async function syncAlerts(config,req,st){
+ if(st){let fare=false;const t=Date.now();
+  try{for(const p of config.apts||[]){const s0=JSON.parse(st.extra['alert:nv:'+p.id]||'null')||{open:false};
+   if(E.aptStatus(config,st,p.id)==='unverifiable'?(!s0.open||t-(s0.last||0)>=ALERT_REMIND_MS):s0.open){fare=true;break}}}catch(e){fare=true}
+  if(!fare)return}
  if((await kv('SET','alert:lock','1','NX','EX','60'))!=='OK')return;      // un solo controllo alla volta
  try{
   const site=process.env.SITE_URL||'https://'+req.headers.host;
@@ -611,19 +618,39 @@ if(a==='login'){if(!S()||!process.env.ADMIN_USER||!process.env.ADMIN_PASSWORD)re
 // ---- Sincronizzazione: chiamabile dallo script Apps Script (header x-sync-secret = SYNC_SECRET) o da un admin loggato ----
 const machine=()=>{const s=process.env.SYNC_SECRET||'',h=String(req.headers['x-sync-secret']||'');return !!s&&!!h&&eq(h,s)};
 if(a==='sync'||a==='reconcile'||a==='sync_status'){
- if(!machine()&&!auth(req))return res.status(401).json({err:'Non autorizzato'});
- const config=await cfg(req);
- if(a==='sync'){const out=await E.syncAll(config,{force:!!b.force,feeds:b.feeds!==false,registry:b.registry!==false,drain:!!b.drain,events:!!b.events});
-  await syncAlerts(config,req).catch(e=>console.error('syncAlerts:',e.message));
+ const mac=machine();
+ if(!mac&&!auth(req))return res.status(401).json({err:'Non autorizzato'});
+ // Giro automatico non forzato (lo script del foglio, ogni 5 minuti): configurazione e finestra tranquilla con un solo comando (MGET).
+ // Forzato (il foglio ha scritto dati nuovi), con la coda da svuotare o da Gestione: sempre il giro completo.
+ const tranquilla=a==='sync'&&mac&&!b.force&&!b.drain;
+ let config,q=null;
+ if(tranquilla){const r=await kv('MGET','cfg',AV.K.quiet);if(!Array.isArray(r)||r.length!==2)throw new Error('KV: risposta MGET non valida');config=await cfgDa(r[0],req);q=r[1]}
+ else config=await cfg(req);
+ if(a==='sync'){const P=require('./_pagato.js'),ck=!!(process.env.STRIPE_CHECKIN_SECRET_KEY||process.env.STRIPE_SECRET_KEY),opt={force:!!b.force,feeds:b.feeds!==false,registry:b.registry!==false,drain:!!b.drain,events:!!b.events};
+  const pagErr=e=>({controllate:0,recuperate:0,errori:[String(e&&e.message||e).slice(0,80)]}),ckFermo=()=>({controllate:0,recuperati:0,abbinati:0,errore:false});
+  // Finestra tranquilla (E.syncQuiet): l'ultimo giro completo, da pochi minuti, era tutto a posto e da allora né le prenotazioni del sito né la
+  // configurazione sono cambiate; feed e registro non vanno ancora riscaricati. Risposta = stato di quel giro. Resta la rete di sicurezza dei
+  // pagamenti (sulle prenotazioni appena lette); messaggi e controlli periodici aspettano il giro completo successivo (al più 5 minuti).
+  const z=q?await E.syncQuiet(config,q,opt):null;
+  if(z&&z.resp){const out=z.resp;
+   out.pagamenti=await P.riconciliaInAttesa(req,{bks:z.bks}).catch(pagErr);
+   if(ck)out.checkin=ckFermo();
+   out.messaggi={inviati:0,saltati:0,errori:0,rinviati:true};
+   return res.json(out)}
+  // Giro completo: UNA lettura dello stato (E.syncRun) con le chiavi che servono dopo (avvisi, messaggi, controllo del check-in)
+  const {resp:out,st}=await E.syncRun(config,Object.assign(opt,{bks:z&&z.bks||null,extra:['msg:auto','msg:pulizia','checkin:ric',...(config.apts||[]).map(p=>'alert:nv:'+p.id)]}));
+  await syncAlerts(config,req,st).catch(e=>console.error('syncAlerts:',e.message));
   // rete di sicurezza dei pagamenti: prenotazioni rimaste "in attesa" con una sessione Stripe già pagata (webhook perso) vengono confermate qui
-  out.pagamenti=await require('./_pagato.js').riconciliaInAttesa(req).catch(e=>({controllate:0,recuperate:0,errori:[String(e&&e.message||e).slice(0,80)]}));
-  // check-in online pagati con il numero di prenotazione ma senza webhook arrivato (non lancia; al più ogni 10 minuti)
-  if(process.env.STRIPE_CHECKIN_SECRET_KEY||process.env.STRIPE_SECRET_KEY)out.checkin=await CK.riconcilia();
-  // messaggi automatici e conservazione delle conversazioni: confinati (non lanciano, al massimo ~6 secondi), la sincronizzazione delle date non ne dipende
-  let bks=null;try{bks=await E.bkAll()}catch(e){bks=null}      // senza l'elenco delle prenotazioni non si manda né si cancella nulla
-  out.messaggi=bks?await MSG.esegui(config,bks,siteOf(req)).catch(()=>({errori:1})):{errori:1};
-  if(bks)await MSG.pulizia(bks).catch(()=>{});
-  await RIC.elenco().catch(()=>{});      // le richieste di ricevuta scadute si cancellano anche se nessuno apre la Gestione
+  out.pagamenti=await P.riconciliaInAttesa(req,{bks:st.bks}).catch(pagErr);
+  // check-in online pagati con il numero di prenotazione ma senza webhook arrivato (non lancia; al più ogni 10 minuti: con il turno ancora in corso, checkin:ric, non si chiama)
+  if(ck)out.checkin=st.extra['checkin:ric']!=null?ckFermo():await CK.riconcilia();
+  // messaggi automatici e conservazione delle conversazioni: confinati (non lanciano, al massimo ~6 secondi), la sincronizzazione delle date non ne dipende.
+  // Prenotazioni: quelle lette dal giro; se la rete di sicurezza ne ha appena confermata una si rileggono, così il benvenuto parte in questo giro come prima.
+  let bks=st.bks;if(out.pagamenti&&out.pagamenti.recuperate){try{bks=await E.bkAll()}catch(e){bks=null}}      // senza l'elenco delle prenotazioni non si manda né si cancella nulla
+  out.messaggi=bks?await MSG.esegui(config,bks,siteOf(req),{auto:st.extra['msg:auto']}).catch(()=>({errori:1})):{errori:1};
+  if(bks&&st.extra['msg:pulizia']==null)await MSG.pulizia(bks).catch(()=>{});      // al più ogni 20 ore (msg:pulizia): con il turno in corso non si chiama
+  if(st.pulizia)await RIC.elenco().catch(()=>{});      // le richieste di ricevuta scadute si cancellano anche se nessuno apre la Gestione (al più ogni ora, con gli hold scaduti)
+  await E.syncQuietSave(config,st,{ok:!(out.messaggi&&out.messaggi.errori)}).catch(()=>{});      // messaggi da riprovare: niente finestra tranquilla
   return res.json(out)}
  if(a==='reconcile')return res.json(await E.reconcile(config,{days:Math.min(Math.max(+b.days||90,7),180)}));
  const [last,logs]=await Promise.all([jg('reconcile:last'),kv('LRANGE','sync:log','0','19')]);

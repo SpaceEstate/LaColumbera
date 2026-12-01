@@ -273,8 +273,18 @@ return {n}
 const K = {
   ics: id => 'ics:' + id, reg: 'reg:snap', holds: apt => 'holds:' + apt, bkh: 'bkh', bkMig: 'bkh:migrated',
   outbox: 'outbox:sheet', log: 'sync:log', recon: 'reconcile:last', lockFeeds: 'lock:feeds', lockReg: 'lock:reg',
+  quiet: 'sync:quiet', pulizia: 'sync:pulizia',
   done: (code, step) => 'done:' + code + ':' + step, lock: (code, step) => 'lock:' + code + ':' + step
 };
+// Sincronizzazione automatica e consumo di KV (Upstash conta ogni comando, anche dentro una pipeline):
+//  - finestra tranquilla: dopo un giro completo in cui era tutto a posto, fino a QUIET_MARGIN_SEC prima che un feed o il registro vada
+//    riscaricato (al massimo QUIET_MAX_SEC) non c'è niente da aggiornare: la sincronizzazione automatica non forzata risponde con lo stato
+//    salvato in K.quiet, se le prenotazioni del sito e la configurazione sono le stesse. Finestre più corte di QUIET_MIN_SEC non si salvano.
+//  - pulizie che non servono a ogni giro (hold scaduti, ricevute vecchie): al più una volta ogni PULIZIA_SEC.
+//  - riallineamento: quando un giro riscarica un feed o il registro perché scaduto (non un nuovo tentativo dopo un errore), riscarica insieme
+//    anche quelli che scadrebbero entro ANTICIPO_MIN (prima del giro successivo: lo script chiama ogni 5 minuti). Senza, un feed aggiornato da
+//    solo (dalla pagina di un visitatore, o dopo un errore) resterebbe sfasato e la finestra tranquilla, che finisce alla prima scadenza, quasi sparirebbe.
+const QUIET_MAX_SEC = 540, QUIET_MARGIN_SEC = 30, QUIET_MIN_SEC = 60, PULIZIA_SEC = 3600, ANTICIPO_MIN = 5;
 const hashToObj = r => {
   if (!r) return {};
   if (!Array.isArray(r)) return r;
@@ -367,14 +377,17 @@ function makeEngine(deps) {
       return { ok: false, http: 0, error: code + ': ' + clean(e && e.message) };
     } finally { clearTimeout(timer); }
   }
+  // un solo comando (MGET) per tutti gli snapshot: chiave assente = null; un errore di KV lancia (mai "nessun dato")
   async function getSnaps(feeds) {
     if (!feeds.length) return [];
-    return (await kvp(feeds.map(f => ['GET', K.ics(f.feedId)]))).map(bkParse);
+    const r = await kv('MGET', ...feeds.map(f => K.ics(f.feedId)));
+    if (!Array.isArray(r) || r.length !== feeds.length) throw new Error('KV: risposta MGET non valida');
+    return r.map(bkParse);
   }
   // Scarica un feed e aggiorna lo snapshot. Un fallimento NON azzera gli eventi: resta l'ultimo snapshot valido.
-  async function refreshFeed(feed) {
+  // prev = snapshot attuale, letto da chi chiama dopo aver preso il lock (refreshFeedList)
+  async function refreshFeed(feed, prev) {
     const t = now();
-    const prev = bkParse(await kv('GET', K.ics(feed.feedId)));
     const base = prev || { feedId: feed.feedId, events: [], lastSuccess: null, eventCount: 0, hash: null, consecutiveFailures: 0, firstSeen: {}, lastChange: null };
     let r;
     if (!feed.url) r = { ok: false, http: 0, error: 'URL_NON_VALIDO' };
@@ -406,7 +419,8 @@ function makeEngine(deps) {
     if (!list.length) return [];
     if (!force && (await kv('SET', K.lockFeeds, '1', 'NX', 'EX', '45')) !== 'OK') return [];
     try {
-      const rs = await Promise.allSettled(list.map(refreshFeed));
+      const prevs = await getSnaps(list);      // riletti DOPO il lock (un altro giro può averli appena aggiornati), tutti con un comando
+      const rs = await Promise.allSettled(list.map((f, i) => refreshFeed(f, prevs[i])));
       const bad = rs.find(x => x.status === 'rejected');
       if (bad) throw bad.reason;
       return rs.map(x => x.value);
@@ -449,9 +463,11 @@ function makeEngine(deps) {
     if (!j || j.ok !== true || j.schema !== 2) return { ok: false, http: r.http, error: (j && j.error) ? 'WEBAPP: ' + clean(j.error) : 'WEBAPP_OBSOLETO_O_RISPOSTA_NON_VALIDA' };
     return { ok: true, http: r.http, data: j };
   }
-  async function refreshRegistry(config, { force = false } = {}) {
-    const t = now(), prev = bkParse(await kv('GET', K.reg));
-    if (!force && !regDue(prev, t)) return { skipped: true };
+  // prev: snapshot già letto da chi chiama (syncRun, prima del lock come qui sotto); undefined = lo legge qui
+  // anticipa: riscarica anche se non è ancora scaduto (riallineamento di syncRun), sempre con il lock
+  async function refreshRegistry(config, { force = false, prev: pre, anticipa = false } = {}) {
+    const t = now(), prev = pre !== undefined ? pre : bkParse(await kv('GET', K.reg));
+    if (!force && !anticipa && !regDue(prev, t)) return { skipped: true };
     if (!force && (await kv('SET', K.lockReg, '1', 'NX', 'EX', '45')) !== 'OK') return { skipped: true, locked: true };
     try {
       const aptIds = (config.apts || []).map(a => a.id);
@@ -492,6 +508,7 @@ function makeEngine(deps) {
   async function outboxPush(b) {
     const m = { code: b.code, id: b.id, da: b.da, a: b.a, notti: b.notti, ospiti: b.ospiti, stato: b.stato, note: b.note, creato: b.creato, annullata_il: b.annullata_il };
     await kv('RPUSH', K.outbox, JSON.stringify({ code: b.code, booking: m, ts: iso(now()) }));
+    await kv('DEL', K.quiet).catch(() => {});        // la coda non è più vuota: il prossimo giro automatico è completo e lo dice al foglio
   }
   async function outboxDrain(max = 20) {
     let done = 0, failed = 0;
@@ -543,8 +560,10 @@ function makeEngine(deps) {
   async function bkPut(b) { await kv('HSET', K.bkh, String(b.code), JSON.stringify(b)); return b; }
   async function bkDel(code) { await kv('HDEL', K.bkh, String(code)); }
   // i checkout abbandonati (mai pagati) non sono prenotazioni: dopo 3 giorni si eliminano. Le prenotazioni confermate/annullate NON si toccano mai.
-  async function bkPurgePending() {
-    const t = now(), dead = (await bkAll()).filter(x => x.stato === 'in_attesa' && t - Date.parse(x.creato) > 3 * DAY);
+  // list: prenotazioni già lette da chi chiama (syncRun); senza, le legge qui
+  const abbandonato = (x, t) => x.stato === 'in_attesa' && t - Date.parse(x.creato) > 3 * DAY;
+  async function bkPurgePending(list) {
+    const t = now(), dead = (list || await bkAll()).filter(x => abbandonato(x, t));
     if (dead.length) await kvp(dead.map(x => ['HDEL', K.bkh, String(x.code)]));
     return dead.length;
   }
@@ -578,9 +597,11 @@ function makeEngine(deps) {
   async function loadAptState(config, aptId) {
     await ensureBkMigrated();
     const feeds = feedsFor(config).filter(f => f.apt === aptId);
-    // ordine voluto: hold -> prenotazioni confermate -> registro -> feed (chi scrive conferma PRIMA di rilasciare l'hold)
-    const res = await kvp([['HGETALL', K.holds(aptId)], ['HGETALL', K.bkh], ['GET', K.reg], ...feeds.map(f => ['GET', K.ics(f.feedId)])]);
-    return { feeds, holds: hashToObj(res[0]), bks: hashToList(res[1]).map(bkParse).filter(x => x && x.code), reg: bkParse(res[2]), snaps: res.slice(3).map(bkParse) };
+    // ordine voluto: hold -> prenotazioni confermate -> registro -> feed (chi scrive conferma PRIMA di rilasciare l'hold). Registro e feed con un solo MGET.
+    const res = await kvp([['HGETALL', K.holds(aptId)], ['HGETALL', K.bkh], ['MGET', K.reg, ...feeds.map(f => K.ics(f.feedId))]]);
+    const m = res[2];
+    if (!Array.isArray(m) || m.length !== feeds.length + 1) throw new Error('KV: risposta MGET non valida');
+    return { feeds, holds: hashToObj(res[0]), bks: hashToList(res[1]).map(bkParse).filter(x => x && x.code), reg: bkParse(m[0]), snaps: m.slice(1).map(bkParse) };
   }
   // carica lo stato e, se qualcosa è scaduto, prova a rinfrescarlo (con lock) prima di decidere
   async function loadFresh(config, aptId) {
@@ -857,30 +878,108 @@ function makeEngine(deps) {
   }
 
   /* ---------- stato sincronizzazione (admin, Apps Script) ---------- */
-  async function syncState(config, { events = false } = {}) {
-    const feeds = feedsFor(config), t = now(), snaps = await getSnaps(feeds), reg = bkParse(await kv('GET', K.reg));
-    const first = bkParse(((await kv('LRANGE', K.outbox, '0', '0')) || [])[0]);
+  // pre: { snaps, reg } già letti da chi chiama (syncRun); senza, li legge qui
+  async function syncState(config, { events = false, pre } = {}) {
+    const feeds = feedsFor(config), t = now(), snaps = pre ? pre.snaps : await getSnaps(feeds), reg = pre ? pre.reg : bkParse(await kv('GET', K.reg));
+    const raw = ((await kv('LRANGE', K.outbox, '0', '0')) || [])[0], first = bkParse(raw);
     return {
       ok: true, now: iso(t), tz: TZ,
       apts: (config.apts || []).map(a => ({ id: a.id, nome: a.nome, max: a.max })),
       feeds: feeds.map((f, i) => { const s = snaps[i]; return { feedId: f.feedId, apt: f.apt, source: f.source, label: f.label, health: feedHealth(s, t), lastAttempt: s && s.lastAttempt || null, lastSuccess: s && s.lastSuccess || null, http: s ? s.http : null, eventCount: s ? s.eventCount : 0, error: s ? s.error : (f.invalid ? 'URL_NON_VALIDO' : null), consecutiveFailures: s ? s.consecutiveFailures : 0, warnings: s && s.warnings || [], invalid: s ? s.invalid || 0 : 0, emptyAfterNonEmpty: !!(s && s.emptyAfterNonEmpty), events: events && s ? (s.events || []).map(e => Object.assign({}, e, { firstSeen: (s.firstSeen || {})[evKey(e)] || null })) : undefined }; }),
       registry: { health: regHealth(reg, t), lastAttempt: reg && reg.lastAttempt || null, lastSuccess: reg && reg.lastSuccess || null, http: reg ? reg.http : null, count: reg ? reg.count : 0, invalid: reg ? (reg.invalid || []).length : 0, error: reg && reg.error || null },
-      outbox: { pending: +(await kv('LLEN', K.outbox)) || 0, oldest: first && first.ts || null },
+      outbox: { pending: raw == null ? 0 : (+(await kv('LLEN', K.outbox)) || 0), oldest: first && first.ts || null },      // coda vuota (il caso normale): basta LRANGE
       thresholds: { feedFreshMin: T.feedFreshMin, feedMaxStaleMin: T.feedMaxStaleMin, regFreshMin: T.regFreshMin, regMaxStaleMin: T.regMaxStaleMin, holdTtlSec: T.holdTtlSec }
     };
   }
-  async function syncAll(config, { force = false, feeds = true, registry = true, drain = false, events = false } = {}) {
+  const noEvents = state => Object.assign({}, state, { feeds: state.feeds.map(f => Object.assign({}, f, { events: undefined })) });
+  // impronte per la finestra tranquilla: feed e appartamenti della configurazione (quello che syncState riporta) e prenotazioni del sito
+  const cfgSig = config => sha1(JSON.stringify([feedsFor(config).map(f => f.feedId), (config.apts || []).map(a => [a.id, a.nome, a.max])]));
+  const bkSig = bks => sha1(JSON.stringify(bks.slice().sort((a, b) => (String(a.code) < String(b.code) ? -1 : 1))));
+
+  // Un giro di sincronizzazione con UNA sola lettura dello stato: snapshot dei feed, registro e chiavi extra di chi chiama in un MGET,
+  // prenotazioni del sito in un HGETALL (salvo bks già lette). Poi tutto lavora su quei dati: niente riletture degli stessi snapshot.
+  //  - feed e registro: forzati se richiesto, altrimenti si riscaricano quelli scaduti. Anche con feeds:false o registry:false: prima lo faceva
+  //    comunque il controllo degli avvisi (loadFresh), dopo il giro; `run` riporta, come prima, solo ciò che è stato chiesto.
+  //  - pulizie: checkout abbandonati a ogni giro (sui dati già letti), hold scaduti al più ogni PULIZIA_SEC (scaduti non contano comunque mai).
+  // Ritorna { resp, st }: resp = la risposta di sempre (syncState + run), st = lo stato letto e aggiornato, per chi chiama (avvisi, pagamenti, messaggi).
+  async function syncRun(config, { force = false, feeds = true, registry = true, drain = false, events = false, extra = [], bks: bksPre = null } = {}) {
     const out = { feeds: null, registry: null, outbox: null, errors: [] };
-    const jobs = [];
-    if (feeds) jobs.push(refreshFeeds(config, { force }).then(r => { out.feeds = r.length; }, e => out.errors.push('feeds: ' + clean(e.message))));
-    if (registry) jobs.push(refreshRegistry(config, { force }).then(r => { out.registry = r.skipped ? 'skipped' : (r.ok ? 'ok' : 'errore'); }, e => out.errors.push('registry: ' + clean(e.message))));
+    const fl = feedsFor(config), aptIds = (config.apts || []).map(a => a.id);
+    if (!bksPre) await ensureBkMigrated();
+    const keys = [K.reg, K.pulizia, ...fl.map(f => K.ics(f.feedId)), ...extra];
+    const res = await kvp(bksPre ? [['MGET', ...keys]] : [['MGET', ...keys], ['HGETALL', K.bkh]]);
+    const m = res[0];
+    if (!Array.isArray(m) || m.length !== keys.length) throw new Error('KV: risposta MGET non valida');
+    const st = { feeds: fl, reg: bkParse(m[0]), snaps: m.slice(2, 2 + fl.length).map(bkParse), extra: {}, pulizia: false,
+      bks: bksPre || hashToList(res[1]).map(bkParse).filter(x => x && x.code) };
+    extra.forEach((k, i) => { st.extra[k] = m[2 + fl.length + i]; });
+    const t = now(), jobs = [];
+    // scaduto per età (non un nuovo tentativo dopo un errore) / entro ANTICIPO_MIN dalla scadenza: per il riallineamento
+    const vecchio = (s, fresh, anticipo) => !!(s && s.status === 'OK' && s.lastSuccess) && !(ageMin(s.lastSuccess, t) <= fresh - anticipo);
+    const allinea = (force && (feeds || registry)) || st.snaps.some(s => vecchio(s, T.feedFreshMin, 0)) || vecchio(st.reg, T.regFreshMin, 0);
+    const fDue = fl.filter((f, i) => (force && feeds) || feedDue(st.snaps[i], t) || (allinea && vecchio(st.snaps[i], T.feedFreshMin, ANTICIPO_MIN)));
+    jobs.push(refreshFeedList(fDue, force && feeds).then(r => {
+      for (const s of r) { const i = fl.findIndex(f => f.feedId === s.feedId); if (i >= 0) st.snaps[i] = s; }
+      if (feeds) out.feeds = r.length;
+    }, e => { if (feeds) out.errors.push('feeds: ' + clean(e.message)); }));
+    const rAnt = allinea && vecchio(st.reg, T.regFreshMin, ANTICIPO_MIN);
+    if (registry || regDue(st.reg, t) || rAnt) jobs.push(refreshRegistry(config, { force: force && registry, prev: st.reg, anticipa: rAnt }).then(r => {
+      if (r.snap) st.reg = r.snap;
+      if (registry) out.registry = r.skipped ? 'skipped' : (r.ok ? 'ok' : 'errore');
+    }, e => { if (registry) out.errors.push('registry: ' + clean(e.message)); }));
     await Promise.all(jobs);
     if (drain) out.outbox = await outboxDrain().catch(e => { out.errors.push('outbox: ' + clean(e.message)); return null; });
-    await holdPurge((config.apts || []).map(a => a.id)).catch(() => {});
-    await bkPurgePending().catch(() => {});
-    const state = await syncState(config, { events });
+    if (m[1] == null && (await kv('SET', K.pulizia, iso(t), 'NX', 'EX', String(PULIZIA_SEC)).catch(() => null)) === 'OK') {
+      st.pulizia = true;
+      await holdPurge(aptIds).catch(() => {});
+    }
+    if (await bkPurgePending(st.bks).catch(() => 0)) st.bks = st.bks.filter(x => !abbandonato(x, now()));
+    st.state = await syncState(config, { events: true, pre: st });      // con gli eventi: è anche lo stato della finestra tranquilla
     if (out.errors.length) await log({ lvl: 'ERR', msg: out.errors.join(' | ') }).catch(() => {});
-    return Object.assign(state, { run: out });
+    st.run = out;
+    return { resp: Object.assign({}, events ? st.state : noEvents(st.state), { run: out }), st };
+  }
+  async function syncAll(config, opts) { return (await syncRun(config, opts)).resp; }
+
+  // stato del calendario pubblico di un appartamento (ok | degraded | unverifiable) dai dati di un giro (syncRun): dipende solo da feed e registro
+  function aptStatus(config, st, aptId) {
+    const idx = st.feeds.map((f, i) => i).filter(i => st.feeds[i].apt === aptId);
+    return computeOccupancy(config, aptId, { feeds: idx.map(i => st.feeds[i]), snaps: idx.map(i => st.snaps[i]), reg: st.reg, bks: st.bks, holds: {} }, { mode: 'guest', holds: false }).status;
+  }
+  // Finestra tranquilla. sano = tutti i feed e il registro scaricati con successo e freschi; sec = secondi fino a QUIET_MARGIN_SEC prima
+  // che il primo di loro vada riscaricato (al massimo QUIET_MAX_SEC; 0 = finestra troppo corta, sotto QUIET_MIN_SEC).
+  function quietTtl(st, t) {
+    let next = Infinity;
+    for (let i = 0; i < st.feeds.length; i++) {
+      const s = st.snaps[i];
+      if (!s || s.status !== 'OK' || feedHealth(s, t) !== 'OK') return { sano: false, sec: 0 };
+      next = Math.min(next, Date.parse(s.lastSuccess) + T.feedFreshMin * MIN);
+    }
+    if (!st.reg || st.reg.status !== 'OK' || regHealth(st.reg, t) !== 'OK') return { sano: false, sec: 0 };
+    next = Math.min(next, Date.parse(st.reg.lastSuccess) + T.regFreshMin * MIN);
+    const sec = Math.min(QUIET_MAX_SEC, Math.floor((next - t) / 1000) - QUIET_MARGIN_SEC);
+    return { sano: true, sec: sec >= QUIET_MIN_SEC ? sec : 0 };
+  }
+  // Dopo un giro completo: salva lo stato per la finestra tranquilla, oppure la chiude se qualcosa non va: feed o registro non a posto,
+  // errori del giro, coda del foglio non vuota, ok = false da chi chiama (per esempio messaggi da riprovare al prossimo giro).
+  // Tutto a posto ma un feed o il registro sta per scadere: nessuna finestra nuova (quella salvata prima finisce comunque entro QUIET_MIN_SEC).
+  async function syncQuietSave(config, st, { ok = true } = {}) {
+    const t = now(), q = quietTtl(st, t);
+    if (!ok || !q.sano || st.run.errors.length || st.state.outbox.pending) { await kv('DEL', K.quiet).catch(() => {}); return 0; }
+    if (!q.sec) return 0;
+    await kv('SET', K.quiet, JSON.stringify({ sig: cfgSig(config), bk: bkSig(st.bks), at: iso(t), fino: t + q.sec * 1000, state: st.state }), 'EX', String(q.sec));
+    return q.sec;
+  }
+  // Giro automatico non forzato: raw = valore di K.quiet già letto. Se la finestra vale per questa configurazione e le prenotazioni del sito
+  // sono le stesse, ritorna { resp, bks } con lo stato salvato (run come in un giro senza niente da riscaricare); altrimenti { bks }
+  // (le prenotazioni lette servono al giro completo) o null. Comandi: solo la lettura delle prenotazioni.
+  async function syncQuiet(config, raw, { feeds = true, registry = true, events = false } = {}) {
+    const c = bkParse(raw), t = now();
+    if (!c || !c.state || c.sig !== cfgSig(config) || !(t < +c.fino)) return null;
+    const bks = await bkAll();
+    if (bkSig(bks) !== c.bk) return { bks };
+    const state = Object.assign({}, c.state, { now: iso(t) });
+    return { bks, resp: Object.assign(events ? state : noEvents(state), { run: { feeds: feeds ? 0 : null, registry: registry ? 'skipped' : null, outbox: null, errors: [], tranquilla: c.at } }) };
   }
   async function log(e) { await kvp([['LPUSH', K.log, JSON.stringify(Object.assign({ ts: iso(now()) }, e))], ['LTRIM', K.log, '0', '199']]); }
 
@@ -969,7 +1068,7 @@ function makeEngine(deps) {
     return out;
   }
 
-  return { T, feedsFor, feedHealth, regHealth, refreshFeeds, refreshRegistry, loadAptState, computeOccupancy, guestBusy, checkRange, conflictsFor, adminOccupancy, occupancyOf, registryRows, bkPurgePending, exportIcs, exportIcsSite, exportIcsAll, confirmBooking, findByCode, syncState, syncAll, reconcile, log, aptExists,
+  return { T, feedsFor, feedHealth, regHealth, refreshFeeds, refreshRegistry, loadAptState, computeOccupancy, guestBusy, checkRange, conflictsFor, adminOccupancy, occupancyOf, registryRows, bkPurgePending, exportIcs, exportIcsSite, exportIcsAll, confirmBooking, findByCode, syncState, syncAll, syncRun, syncQuiet, syncQuietSave, aptStatus, reconcile, log, aptExists,
     regConfermate, regConferma, bkAll, bkGet, bkPut, bkDel, holdAcquire, holdRelease, holdsValid, holdPurge, webappUpsert, registerBooking, outboxPush, outboxDrain };
 }
 

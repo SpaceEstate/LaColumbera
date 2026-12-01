@@ -48,6 +48,7 @@ class FakeKV {
     const O = String(cmd[0]).toUpperCase(), a = cmd.slice(1).map((x, i) => (typeof x === 'number' ? String(x) : x));
     switch (O) {
       case 'GET': { const e = this.get(a[0]); return e ? e.v : null; }
+      case 'MGET': return a.map(k => { const e = this.get(k); return e && e.t === 's' ? e.v : null; });      // come Redis: nil per chiave assente o non stringa
       case 'SET': { const [k, v, ...o] = a; let nx = false, ex = null; for (let i = 0; i < o.length; i++) { const u = String(o[i]).toUpperCase(); if (u === 'NX') nx = true; else if (u === 'EX') ex = +o[++i]; } if (nx && this.get(k)) return null; this.d.set(k, { t: 's', v: String(v), exp: ex ? clock.now() + ex * 1000 : null }); return 'OK'; }
       case 'DEL': { let n = 0; for (const k of a) if (this.d.delete(k)) n++; return n; }
       case 'INCR': { const e = this.get(a[0]); const n = (e ? parseInt(e.v, 10) || 0 : 0) + 1; this.d.set(a[0], { t: 's', v: String(n), exp: e ? e.exp : null }); return n; }      // come Redis: INCR non cambia la scadenza

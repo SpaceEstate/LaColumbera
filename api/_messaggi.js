@@ -410,16 +410,19 @@ function makeMessaggi({ kv, kvp, traduci, sendMail, ownerEmail, replyTo, issueTo
   /* ---------- invii automatici (dalla sincronizzazione) ---------- */
   // Idempotente: ogni invio prende prima il suo marcatore (SET NX), così due sincronizzazioni insieme non mandano due volte lo stesso messaggio.
   // Si ferma da solo dopo budgetMs e non lancia mai: la sincronizzazione delle date non deve mai aspettare né fallire per colpa dei messaggi.
-  async function esegui(config, bks, site, { budgetMs = 6000 } = {}) {
+  // auto: valore di msg:auto già letto dalla sincronizzazione (null = chiave assente); undefined = lo legge qui
+  async function esegui(config, bks, site, { budgetMs = 6000, auto } = {}) {
     const out = { inviati: 0, saltati: 0, errori: 0 }, t0 = ms(), tardi = () => ms() - t0 > budgetMs;
     try {
-      const [regRaw, progRaw] = await kvp([['GET', 'msg:auto'], ['HGETALL', 'msg:prog']]);
+      const [regRaw, progRaw] = auto !== undefined ? [auto, await kv('HGETALL', 'msg:prog')] : await kvp([['GET', 'msg:auto'], ['HGETALL', 'msg:prog']]);
       const att = (parse(regRaw) || []).filter(r => r && r.attiva), prog = Object.values(hashObj(progRaw)).map(parse).filter(Boolean);
       if (!att.length && !prog.length) return out;
       const t = now(), conf = (bks || []).filter(b => b && b.stato === 'confermata'), cand = [];
       for (const r of att) for (const b of conf) { if (!vale(r, b)) continue; const q = quandoParte(r, b, t); if (q != null && q <= t) cand.push({ r, b, key: 'msg:fatto:' + r.id + ':' + b.code }); }
       if (cand.length) {
-        const tpls = new Map((await templates()).map(x => [x.id, x])), fatti = await kvp(cand.map(c => ['GET', c.key]));
+        const fatti = await kv('MGET', ...cand.map(c => c.key));      // un solo comando per tutti i marcatori
+        if (!Array.isArray(fatti) || fatti.length !== cand.length) throw new Error('KV: risposta MGET non valida');      // mai "non ancora inviato" per un errore
+        const tpls = new Map(fatti.some(f => !f) ? (await templates()).map(x => [x.id, x]) : []);      // i template servono solo se c'è qualcosa da mandare
         for (let i = 0; i < cand.length && !tardi(); i++) {
           const { r, b, key } = cand[i], tpl = tpls.get(r.tpl);
           if (fatti[i]) continue;

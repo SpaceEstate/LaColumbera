@@ -39,6 +39,7 @@ Un test cambiato o tolto va dichiarato e motivato nel messaggio di commit; un te
 | Parte | Codice | Prove | Documento |
 |---|---|---|---|
 | Disponibilità e prenotazioni (iCal, hold atomici in Lua, coda di ripresa) | `api/_avail.js`, `api/x.js` | `tests/sim/scenarios.js`, `tests/sim/preavviso.js`, `tests/sim/lua51_check.py` | – |
+| Sincronizzazione e consumo di KV (una lettura per giro, giro tranquillo, riallineamento delle scadenze) | `api/_avail.js` (`syncRun`, `syncQuiet`), `api/x.js` (`a=sync`) | `tests/sim/consumi.js` | «Consumo di KV» qui sotto |
 | Pagamenti Stripe, conferma, annullo e rimborso | `api/stripe-webhook.js`, `api/_pagato.js`, `api/_annulla.js` | `tests/sim/pagamenti.js` | `docs/pagamenti.md` |
 | Foglio Prenotazioni (script Apps Script, **non** nel repository) | – | `tests/sim/scenarios.js` con `LC_GAS_FILE` | `docs/foglio-prenotazioni.md` |
 | Accessi (area clienti, Guest Card, login della Gestione, link con la chiave personale) | `api/_accesso.js`, `api/x.js` | `tests/sim/sicurezza.js` | `docs/gdpr/sicurezza-accessi.md` |
@@ -56,6 +57,15 @@ Una modifica a uno di questi punti va verificata anche nel repository Checkin.
 - **Alloggiati Web.** Il modulo del tracciato in Checkin è un porting di `api/_alloggiati.js`; il test di Checkin lo confronta con questo file se si imposta `LACOLUMBERA_DIR`.
 - **Informativa.** `privacy.html` descrive anche il check-in: che cosa riceve il gestore e in che forma (immagine del documento e riepilogo nel testo dell'email), i fornitori coinvolti (dal 14/11/2026 nessun servizio esterno per il riepilogo) e la regola dell'imposta di soggiorno (dai 14 anni, al massimo 10 notti). Se Checkin cambia uno di questi fatti va aggiornata qui; la prova I6 di `tests/sim/informativa.js` ne fissa i punti principali.
 
+## Consumo di KV (Upstash)
+
+Il piano gratuito ha 500.000 comandi al mese; ogni comando conta, anche dentro una pipeline, e uno script Lua conta 1 più ogni `redis.call`. Il consumo principale è la sincronizzazione che lo script del foglio chiama ogni 5 minuti (8.640 volte al mese).
+
+- **Una lettura per giro** (`syncRun`): snapshot dei feed, registro e chiavi di servizio (avvisi, turni del check-in e della pulizia dei messaggi, regole dei messaggi) in un solo `MGET`, prenotazioni in un `HGETALL`. Il resto del giro lavora su quei dati: non rileggere le stesse chiavi.
+- **Giro tranquillo** (`syncQuiet`, chiave `sync:quiet`): dopo un giro completo in cui era tutto a posto, fino a 30 secondi prima che un feed o il registro vada riscaricato, il giro automatico non forzato risponde con lo stato salvato (2 comandi). Mai con `force` o `drain`, da Gestione, con prenotazioni del sito o configurazione cambiate, con un feed o il registro non a posto, con la coda del foglio non vuota o messaggi da riprovare. La rete di sicurezza dei pagamenti gira anche nel giro tranquillo.
+- **Riallineamento**: quando un giro riscarica qualcosa perché scaduto, riscarica insieme ciò che scadrebbe entro 5 minuti, così feed e registro restano in fase e i giri tranquilli non spariscono.
+- Le soglie sono in `tests/sim/consumi.js` (K1): se una modifica le supera, la prova fallisce. Se una modifica aggiunge comandi a ogni giro, va giustificata e le soglie aggiornate nello stesso commit.
+
 ## Come verificare (nessuna rete, nessun servizio reale)
 
 Le stesse prove partono da sole su GitHub a ogni push e a ogni pull request (`.github/workflows/prove.yml`, scheda «Actions»): una spunta rossa vuol dire che qualcosa si è rotto e va sistemato prima di unire o pubblicare.
@@ -65,7 +75,7 @@ Le dipendenze di prova si installano **fuori** dal repository: `node_modules` de
 ```bash
 npm install --prefix /tmp/testdeps wasmoon jsdom
 set -o pipefail
-for f in scenarios pagamenti preavviso sicurezza messaggi sito istat adempimenti informativa ui; do
+for f in scenarios pagamenti preavviso sicurezza messaggi sito istat adempimenti informativa consumi ui; do
   printf '%-12s ' "$f"
   NODE_PATH=/tmp/testdeps/node_modules JSDOM_PATH=/tmp/testdeps/node_modules/jsdom node "tests/sim/$f.js" 2>/dev/null | tail -1 || echo "  ↑ FALLITO: $f"
 done
@@ -83,7 +93,7 @@ node -e "const A=require('./api/_avail.js');require('fs').writeFileSync('/tmp/lu
 /tmp/luavenv/bin/python tests/sim/lua51_check.py      # deve finire con «COMPATIBILE CON LUA 5.1»
 ```
 
-## Baseline (14/11/2026; partenza commit `6336695`, sicurezza +4 con S25, S26, S27 e S28, pagamenti +7 con P20, P21, P22, P23, C7, R6 e F3, ui +22 con W15c, W15d, W30b, W1v, W39, W14b, U5e, W15e, W16b, W16c, W40, U16b, U4o, U4s, U4p, U4q, U4r, W27b, W41, U4t, W42 e W43, sito +2 con S10 e S11, scenarios +3 con X21, X22 e X23, messaggi +9 con M16, M17, M18, M19, M20, M21, M22, M23 e M24, adempimenti +2 con L6b e W6b, informativa +1 con I6)
+## Baseline (14/11/2026; partenza commit `6336695`, sicurezza +4 con S25, S26, S27 e S28, pagamenti +7 con P20, P21, P22, P23, C7, R6 e F3, ui +22 con W15c, W15d, W30b, W1v, W39, W14b, U5e, W15e, W16b, W16c, W40, U16b, U4o, U4s, U4p, U4q, U4r, W27b, W41, U4t, W42 e W43, sito +2 con S10 e S11, scenarios +3 con X21, X22 e X23, messaggi +9 con M16, M17, M18, M19, M20, M21, M22, M23 e M24, adempimenti +2 con L6b e W6b, informativa +1 con I6; 01/12/2026: consumi nuova, con K1–K6)
 
 | Prova | Risultato |
 |---|---|
@@ -96,6 +106,7 @@ node -e "const A=require('./api/_avail.js');require('fs').writeFileSync('/tmp/lu
 | istat | 30 ok |
 | adempimenti | 42 ok (40 fino a `69c7337`) |
 | informativa | 6 ok (5 fino a `916de01`) |
+| consumi | 6 ok (nuova dal 01/12/2026: prima non c'era) |
 | ui | 123 ok (121 fino a `2adeacb`, 120 fino a `6e23208`, 119 fino a `72ae77a`, 114 fino a `df2bf66`, 113 fino a `1b9259a`, 112 fino a `69c7337`, 111 fino a `ab429ea`, 101 fino a `0761b7a`, 104 fino a `fa9b43f`, 105 fino a `8e09aa1`, 106 fino a `930c8df`, 107 fino a `0124e23`, 108 fino a `97368a3`, 109 fino a `7036859`, 110 fino a `d6ff156`) |
 | lua51_check | compatibile con Lua 5.1 |
 

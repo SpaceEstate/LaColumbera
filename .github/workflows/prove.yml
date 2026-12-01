@@ -45,14 +45,14 @@ jobs:
         run: |
           set -o pipefail
           esito=0
-          for f in scenarios pagamenti preavviso sicurezza messaggi sito istat adempimenti informativa ui; do
+          for f in scenarios pagamenti preavviso sicurezza messaggi sito istat adempimenti informativa consumi ui; do
             echo "::group::$f"
             gas=""; [ "$f" = scenarios ] && gas="${GAS_VERO:-}"
             LC_GAS_FILE="$gas" NODE_PATH=/tmp/testdeps/node_modules JSDOM_PATH=/tmp/testdeps/node_modules/jsdom node "tests/sim/$f.js" | tee "/tmp/prova-$f.txt" || esito=1
             echo "::endgroup::"
           done
           echo "Riepilogo:"
-          for f in scenarios pagamenti preavviso sicurezza messaggi sito istat adempimenti informativa ui; do printf '  %-12s %s\n' "$f" "$(tail -1 "/tmp/prova-$f.txt")"; done
+          for f in scenarios pagamenti preavviso sicurezza messaggi sito istat adempimenti informativa consumi ui; do printf '  %-12s %s\n' "$f" "$(tail -1 "/tmp/prova-$f.txt")"; done
           # senza jsdom ui.js esce con successo saltando tutto: qui deve girare davvero
           if grep -q "prove UI saltate" /tmp/prova-ui.txt; then echo "::error::prove dell'interfaccia saltate (jsdom mancante)"; esito=1; fi
           exit $esito
